@@ -1,5 +1,22 @@
 # Changelog
 
+## v0.15.0
+
+**The Steam build v1.9.7.20 (J514) is supported.** It is v1.9.7.19 with everything moved. No
+function the mod touches changed.
+
+**A game update no longer needs a new release as long as the code only moves.** On a build it
+does not know, the DLL now looks its addresses up by signature: byte patterns taken from the
+game's code, each of which has to match exactly once. Data addresses and struct offsets are
+read at two independent places that have to agree. The patterns contain the struct offsets the
+mod relies on as fixed bytes, so a changed layout makes them miss instead of resolving to
+something wrong.
+
+If the core cannot be resolved, nothing is patched and the companion reports "needs an update",
+as before. If only the overlay's functions are missing, high FPS runs without the overlay.
+Builds the DLL knows keep their verified address sets. `UseSignatures = 1` forces the lookup
+on a known build and logs how it compares with the built-in set.
+
 ## v0.14.0
 
 **You can see that it is running.** Nothing on screen used to say so: the companion kept

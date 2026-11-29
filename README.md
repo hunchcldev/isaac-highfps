@@ -14,10 +14,14 @@ This is a beta. If something stutters or looks wrong, please
 
 ## What you need
 
-- The game on Steam, up to date (v1.9.7.19). The version before it (v1.9.7.17) and the
-  REPENTOGON copy (v1.9.7.12) work too.
+- The game on Steam, up to date (v1.9.7.20). The two versions before it (v1.9.7.19 and
+  v1.9.7.17) and the REPENTOGON copy (v1.9.7.12) work too.
 - Windows. For Steam Deck and Linux see [below](#steam-deck-and-linux).
 - A display that runs above 60 Hz.
+
+After a game update the mod usually keeps working, because it looks up what it needs in the
+new version by itself. If an update changes too much, the mod does nothing until a new release
+is out, and the Workshop item tells you so.
 
 ## Install
 
@@ -62,9 +66,9 @@ Lua mod cannot change the frame rate, so the item only reports what the DLL is d
 | What you see | What it means | What to do |
 |---|---|---|
 | "High FPS x.y.z is out" | It works, but a newer release exists | Install the latest release |
-| "High FPS needs an update for this game version" | The DLL does not know your game version and has changed nothing | Install the latest release |
+| "High FPS needs an update for this game version" | This release does not work with your game version and has changed nothing | Install the latest release |
 | "High FPS is not installed" | No DLL was found | Check that `winmm.dll` is next to `isaac-ng.exe` and that your antivirus has not removed it |
-| The game closes right after starting | A release older than v0.14.0 on the current game version | Delete `winmm.dll`, install the latest release |
+| The game closes right after starting | A release older than v0.14.0 on a newer game version | Delete `winmm.dll`, install the latest release |
 | Nothing changes and there is no log file | Windows did not load the DLL | Check the folder, then try [the second file name](#if-windows-does-not-load-the-dll) |
 | There is a log file but the game stays at 60 | The display runs at 60 Hz, or a cap is set | Check the refresh rate in Windows display settings and `MaxFps` in the ini |
 | The download is blocked or the file disappears | Your browser or antivirus stepped in | See [Antivirus warnings](#antivirus-warnings) |
@@ -173,8 +177,7 @@ Three changes are made to the running game in memory. No file is modified.
 3. For the frames in between, every moving thing is placed where it would be at that moment.
 
 Before anything is changed, every place the mod is about to touch is compared with what it
-expects to find. If one of them does not match, for example on a game version it does not
-know, nothing is changed and the game runs as usual.
+expects to find. If one of them does not match, nothing is changed and the game runs as usual.
 
 Details are in [docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md).
 

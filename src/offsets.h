@@ -36,9 +36,11 @@ inline constexpr uintptr_t kImageBase = 0x00400000;
 // only protection is that every address is checked to be mapped (Readable in dllmain) and
 // every patch site compared byte-for-byte before anything is written. That is what makes an
 // unknown build a no-op rather than a crash, which is what the README promises.
-enum Build { kBuild_1_9_7_17 = 0, kBuild_1_9_7_12 = 1, kBuild_1_9_7_19 = 2 };
+enum Build { kBuild_1_9_7_17 = 0, kBuild_1_9_7_12 = 1, kBuild_1_9_7_19 = 2, kBuild_1_9_7_20 = 3,
+             kBuild_Signature = 4 };
 inline Build g_build = kBuild_1_9_7_17;
 inline bool  g_isRepentogon = false;
+constexpr uint32_t kTimeDateStamp_1_9_7_20 = 0x6B0775BF;
 constexpr uint32_t kTimeDateStamp_1_9_7_19 = 0x6B01D5E1;
 constexpr uint32_t kTimeDateStamp_1_9_7_17 = 0x69E6E3A7;
 constexpr uint32_t kTimeDateStamp_1_9_7_12 = 0x68154D8D;
@@ -278,7 +280,51 @@ inline constexpr uintptr_t kGateParity = 0x009551CF;
 // For 1.9.7.12 it retargets the addresses that moved. The wrapper-hook and limiter SITES
 // are not here - those live in their build-specific patch functions in dllmain, because
 // the code shape differs, not just the address.
+inline bool IsKnownBuild(uint32_t timeDateStamp) {
+    return timeDateStamp == kTimeDateStamp_1_9_7_20 || timeDateStamp == kTimeDateStamp_1_9_7_19 ||
+           timeDateStamp == kTimeDateStamp_1_9_7_17 || timeDateStamp == kTimeDateStamp_1_9_7_12;
+}
+
 inline void SelectBuild(uint32_t timeDateStamp) {
+    if (timeDateStamp == kTimeDateStamp_1_9_7_20) {
+        g_build = kBuild_1_9_7_20;
+
+        kGManagerPtr   = 0x00C9B194;
+        kGameObjPtr    = 0x00C9A5F8;
+        kGMenuManager  = 0x00C9B9A4;
+        kGameTick      = 0x00026508;
+        kMgrFrameCount = 0x0004AE8C;
+
+        kManagerUpdateWrp   = 0x009C2E40;
+        kWrapperPushOperand = 0x00C84FF4;
+        kLimiterFlagTest    = 0x009469CD;
+        kLimiterVsyncJnz    = 0x009469DB;
+
+        kConstHalfShared = 0x00BCF4C0;
+        kConst065        = 0x00BCF518;
+        kSnapScaleA      = 0x00C21418;
+        kSnapScaleB      = 0x00C21420;
+        kCrtFloor        = 0x00B11877;
+        kRayPhaseAdvance = 0x009ACDF6;
+
+        kGraphicsManager = 0x00C9F950;
+        kGWindowFlags    = 0x00C9F954;
+        kScreenWidth     = 0x00C9F0D4;
+        kScreenHeight    = 0x00C9F0D8;
+        kOrthoWidth      = 0x00C9EE7C;
+        kOrthoHeight     = 0x00C9F0D0;
+        kCurrentShader   = 0x00C5FF08;
+
+        kPushRenderTarget = 0x0068A4F0;
+        kPopRenderTarget  = 0x0068A540;
+        kSetRenderTarget  = 0x00A31F10;
+        kClearTarget      = 0x00A31E50;
+        kFlushBatches     = 0x00A32C60;
+        kSelectShader     = 0x00A2DC60;
+        kCreateRenderTgt  = 0x00A2B8B0;
+        kLuaPostRender    = 0x0086CFA0;
+        return;
+    }
     if (timeDateStamp == kTimeDateStamp_1_9_7_19) {
         g_build = kBuild_1_9_7_19;
 

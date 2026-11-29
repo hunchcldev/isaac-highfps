@@ -122,9 +122,9 @@ The DLL publishes these globals into the Lua state:
 
 ```lua
 HIGH_FPS_NATIVE        -- api version (3); present only while frames are actually being added
-HIGH_FPS_STATUS        -- "starting", "active" or "unsupported" (this game version is not known
-                       -- to the DLL, nothing was patched); absent on 0.13.0 and older
-HIGH_FPS_VERSION       -- release version, e.g. "0.14.0"; absent means 0.12.0 or older
+HIGH_FPS_STATUS        -- "starting", "active" or "unsupported" (the DLL does not work with this
+                       -- game version, nothing was patched); absent on 0.13.0 and older
+HIGH_FPS_VERSION       -- release version, e.g. "0.15.0"; absent means 0.12.0 or older
 HIGH_FPS_RATE          -- frames per second measured over the last second
 HIGH_FPS_INTERMEDIATE  -- true while the frame being rendered is one vanilla never drew
 ```
@@ -147,6 +147,27 @@ The DLL already does this for the two input edge functions: `Input.IsActionTrigg
 60 times a second and a press it reported on the real frame would otherwise be reported again
 on every frame rendered before the next poll. Held state (`IsActionPressed`,
 `IsButtonPressed`) is untouched. `InputEdgeGate = 0` in the ini turns this off.
+
+## Game versions
+
+The addresses the mod needs differ in every build of the game. The DLL reads the build stamp
+from the executable's header. For the builds it knows it uses an address set that was checked
+against that build.
+
+On any other build it looks the addresses up by signature. A signature is a short run of bytes
+from the game's code, with the parts masked that change when code moves. Each one has to match
+exactly once in the code section. A data address or a struct offset is read out of the matching
+instruction, and it is read at two unrelated places that have to give the same value. The struct
+offsets the mod relies on are fixed bytes of the patterns, so a changed layout makes a pattern
+miss instead of resolving to something wrong.
+
+The signatures come in four groups. Without the core group (update wrapper, limiter, tick
+counters) nothing is patched and `HIGH_FPS_STATUS` reads "unsupported". Without the overlay
+group the mod runs with the overlay off. Without the group for the room slide or the one for the
+stage light rays, only that feature is off. The log names every signature that did not resolve.
+
+The REPENTOGON copy always uses its built-in set. `UseSignatures = 1` in the ini forces the
+lookup on a known Steam build and logs how the result compares with the built-in set.
 
 ## Safety
 

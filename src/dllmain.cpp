@@ -50,6 +50,7 @@ struct Config {
     bool sceneMotion = true;         // smooth the room-transition slide and the menu camera too
     bool showFps = false;
     bool pretendUnsupported = false;
+    bool useSignatures = false;
 } g_cfg;
 
 void LoadConfig() {
@@ -74,6 +75,7 @@ void LoadConfig() {
     g_cfg.sceneMotion       = GetPrivateProfileIntA("highfps", "SceneMotion", 1, path) != 0;
     g_cfg.showFps           = GetPrivateProfileIntA("highfps", "ShowFps", 0, path) != 0;
     g_cfg.pretendUnsupported = GetPrivateProfileIntA("highfps", "PretendUnsupported", 0, path) != 0;
+    g_cfg.useSignatures     = GetPrivateProfileIntA("highfps", "UseSignatures", 0, path) != 0;
 }
 
 inline uint8_t* Addr(uintptr_t staticVa) {
@@ -2251,7 +2253,9 @@ bool InstallOverlay() {
     // We call these rather than patch them, but calling the wrong address is worse than
     // patching it, so each one has to identify itself first. Only the leading bytes are
     // compared: anything further in tends to be an absolute address the loader rebases.
-    const bool b19 = isaac::g_build == isaac::kBuild_1_9_7_19;
+    const bool b19 = isaac::g_build == isaac::kBuild_1_9_7_19 ||
+                     isaac::g_build == isaac::kBuild_1_9_7_20 ||
+                     isaac::g_build == isaac::kBuild_Signature;
 
     static const uint8_t kPush17[]  = {0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x08};
     static const uint8_t kPush19[]  = {0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF8, 0x83, 0xEC, 0x08};
@@ -2694,6 +2698,231 @@ void RearmLuaGateIfRepointed() {
         Log("[warn] lua import table re-pointed and re-adoption failed - gate is off");
 }
 
+namespace Sig {
+enum Kind { Addr, Abs32, Disp32, Witness };
+enum Group { Core, Scene, Ray, Overlay, kGroups };
+struct Entry {
+    const char* name;
+    uintptr_t*  out;
+    Kind        kind;
+    int         at;
+    Group       group;
+    const char* pattern;
+};
+}  // namespace Sig
+
+const Sig::Entry kSignatures[] = {
+#include "signatures.inc"
+};
+constexpr int kSignatureCount = sizeof kSignatures / sizeof kSignatures[0];
+
+constexpr int kMaxPattern = 160;
+struct Pattern {
+    uint8_t bytes[kMaxPattern];
+    uint8_t fixed[kMaxPattern];
+    int     len;
+};
+
+bool ParsePattern(const char* s, Pattern& p) {
+    p.len = 0;
+    for (;;) {
+        while (*s == ' ') ++s;
+        if (!*s) break;
+        if (p.len >= kMaxPattern || !s[1]) return false;
+        if (s[0] == '?') {
+            p.bytes[p.len] = 0;
+            p.fixed[p.len] = 0;
+        } else {
+            const char hex[3] = {s[0], s[1], 0};
+            p.bytes[p.len] = static_cast<uint8_t>(strtoul(hex, nullptr, 16));
+            p.fixed[p.len] = 1;
+        }
+        ++p.len;
+        s += 2;
+    }
+    return p.len > 0 && p.fixed[0];
+}
+
+int ScanPattern(const uint8_t* text, size_t len, const Pattern& p, int stopAt, const uint8_t** first) {
+    if (len < static_cast<size_t>(p.len)) return 0;
+    int found = 0;
+    const uint8_t* cur = text;
+    const uint8_t* last = text + len - p.len;
+    while (cur <= last) {
+        cur = static_cast<const uint8_t*>(memchr(cur, p.bytes[0], last - cur + 1));
+        if (!cur) break;
+        int i = 1;
+        while (i < p.len && (!p.fixed[i] || cur[i] == p.bytes[i])) ++i;
+        if (i == p.len) {
+            if (!found && first) *first = cur;
+            if (++found >= stopAt) break;
+        }
+        ++cur;
+    }
+    return found;
+}
+
+bool TextSection(const uint8_t** begin, size_t* len) {
+    auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(g_base);
+    auto* nt  = reinterpret_cast<IMAGE_NT_HEADERS32*>(g_base + dos->e_lfanew);
+    auto* sec = IMAGE_FIRST_SECTION(nt);
+    for (unsigned i = 0; i < nt->FileHeader.NumberOfSections; ++i, ++sec) {
+        if (memcmp(sec->Name, ".text\0\0\0", 8) != 0) continue;
+        *begin = reinterpret_cast<const uint8_t*>(g_base + sec->VirtualAddress);
+        *len = sec->Misc.VirtualSize;
+        return *len > 0x100 && Readable(*begin, *len);
+    }
+    return false;
+}
+
+uintptr_t ImportSlot(const char* funcName) {
+    auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(g_base);
+    auto* nt = reinterpret_cast<IMAGE_NT_HEADERS32*>(g_base + dos->e_lfanew);
+    const auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (!dir.VirtualAddress) return 0;
+
+    auto* desc = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(g_base + dir.VirtualAddress);
+    for (; desc->Name; ++desc) {
+        auto* thunk = reinterpret_cast<IMAGE_THUNK_DATA32*>(
+            g_base + (desc->OriginalFirstThunk ? desc->OriginalFirstThunk : desc->FirstThunk));
+        auto* iat = reinterpret_cast<IMAGE_THUNK_DATA32*>(g_base + desc->FirstThunk);
+        for (; thunk->u1.AddressOfData; ++thunk, ++iat) {
+            if (thunk->u1.Ordinal & IMAGE_ORDINAL_FLAG32) continue;
+            auto* byName = reinterpret_cast<IMAGE_IMPORT_BY_NAME*>(g_base + thunk->u1.AddressOfData);
+            if (strcmp(byName->Name, funcName) == 0) return reinterpret_cast<uintptr_t>(iat);
+        }
+    }
+    return 0;
+}
+
+uintptr_t ImportThunk(const uint8_t* text, size_t len, const char* funcName) {
+    const uint32_t slot = static_cast<uint32_t>(ImportSlot(funcName));
+    if (!slot) return 0;
+    Pattern p = {};
+    p.len = 6;
+    p.bytes[0] = 0xFF;
+    p.bytes[1] = 0x25;
+    memcpy(p.bytes + 2, &slot, 4);
+    memset(p.fixed, 1, 6);
+    const uint8_t* hit = nullptr;
+    if (ScanPattern(text, len, p, 2, &hit) != 1) return 0;
+    return reinterpret_cast<uintptr_t>(hit) - (g_base - isaac::kImageBase);
+}
+
+bool ResolveBySignature(bool haveTable) {
+    const uint8_t* text = nullptr;
+    size_t len = 0;
+    if (!TextSection(&text, &len)) {
+        Log("[sig] no readable .text section in the host image");
+        return false;
+    }
+
+    static Pattern pats[kSignatureCount];
+    for (int i = 0; i < kSignatureCount; ++i) {
+        if (!ParsePattern(kSignatures[i].pattern, pats[i])) {
+            Log("[sig] %s: pattern does not parse", kSignatures[i].name);
+            return false;
+        }
+    }
+
+    for (int waited = 0; ScanPattern(text, len, pats[0], 2, nullptr) != 1; ++waited) {
+        if (waited >= 300) {
+            Log("[sig] %s did not show up in .text within 30 s", kSignatures[0].name);
+            return false;
+        }
+        Sleep(100);
+    }
+
+    const uintptr_t delta = g_base - isaac::kImageBase;
+    static uintptr_t value[kSignatureCount];
+    static bool ok[kSignatureCount];
+    bool groupOk[Sig::kGroups] = {true, true, true, true};
+
+    for (int i = 0; i < kSignatureCount; ++i) {
+        const Sig::Entry& e = kSignatures[i];
+        const uint8_t* hit = nullptr;
+        const int n = ScanPattern(text, len, pats[i], e.kind == Sig::Witness ? 1 : 2, &hit);
+        ok[i] = e.kind == Sig::Witness ? n >= 1 : n == 1;
+        value[i] = 0;
+        if (ok[i] && e.kind == Sig::Addr)
+            value[i] = reinterpret_cast<uintptr_t>(hit) - delta + e.at;
+        if (ok[i] && e.kind == Sig::Abs32)
+            value[i] = *reinterpret_cast<const uint32_t*>(hit + e.at) - delta;
+        if (ok[i] && e.kind == Sig::Disp32)
+            value[i] = *reinterpret_cast<const uint32_t*>(hit + e.at);
+        if (!ok[i]) {
+            groupOk[e.group] = false;
+            Log("[sig] %s: %s", e.name, n == 0 ? "no match" : "more than one match");
+        }
+    }
+
+    for (int i = 0; i < kSignatureCount; ++i) {
+        for (int j = i + 1; j < kSignatureCount; ++j) {
+            const Sig::Entry& a = kSignatures[i];
+            const Sig::Entry& b = kSignatures[j];
+            if (!a.out || a.out != b.out || !ok[i] || !ok[j] || value[i] == value[j]) continue;
+            groupOk[a.group] = false;
+            groupOk[b.group] = false;
+            Log("[sig] %s: two sites disagree (0x%08X and 0x%08X)", a.name,
+                (unsigned)value[i], (unsigned)value[j]);
+        }
+    }
+
+    if (!groupOk[Sig::Core]) return false;
+
+    int resolved = 0, compared = 0, differ = 0;
+    for (int i = 0; i < kSignatureCount; ++i) {
+        const Sig::Entry& e = kSignatures[i];
+        if (!e.out || !ok[i] || !groupOk[e.group]) continue;
+        ++resolved;
+        if (haveTable) {
+            ++compared;
+            if (*e.out != value[i]) {
+                ++differ;
+                Log("[sig] %s: table 0x%08X, signature 0x%08X", e.name, (unsigned)*e.out,
+                    (unsigned)value[i]);
+            }
+        }
+        *e.out = value[i];
+    }
+
+    const uintptr_t floorThunk = ImportThunk(text, len, "floor");
+    if (floorThunk) {
+        if (haveTable && floorThunk != isaac::kCrtFloor)
+            Log("[sig] kCrtFloor: table 0x%08X, import thunk 0x%08X", (unsigned)isaac::kCrtFloor,
+                (unsigned)floorThunk);
+        isaac::kCrtFloor = floorThunk;
+    } else if (g_cfg.subpixelSprites) {
+        g_cfg.subpixelSprites = false;
+        Log("[sig] no thunk for floor() - subpixel sprites off");
+    }
+
+    if (groupOk[Sig::Overlay] && isaac::kGraphicsManager + 4 != isaac::kGWindowFlags) {
+        groupOk[Sig::Overlay] = false;
+        Log("[sig] graphics manager and window flags do not line up");
+    }
+    if (!groupOk[Sig::Overlay] && g_cfg.luaOverlay) {
+        g_cfg.luaOverlay = false;
+        Log("[sig] overlay functions not recognised - lua overlay off, mod callbacks run at the "
+            "display rate");
+    }
+    if (!groupOk[Sig::Scene] && g_cfg.sceneMotion) {
+        g_cfg.sceneMotion = false;
+        Log("[sig] room transition or menu not recognised - scene motion off");
+    }
+    if (!groupOk[Sig::Ray] && g_cfg.rayCadence) {
+        g_cfg.rayCadence = false;
+        Log("[sig] light ray advance not recognised - ray cadence off");
+    }
+
+    if (haveTable)
+        Log("[sig] %d addresses resolved by signature, %d of %d agree with the built-in table",
+            resolved, compared - differ, compared);
+    else
+        Log("[sig] %d addresses resolved by signature", resolved);
+    return true;
+}
+
 constexpr double kAnnounceAfterSeconds = 3.0;
 
 DWORD AnnounceWithoutPatching(LONG status) {
@@ -2755,6 +2984,9 @@ DWORD WINAPI Init(LPVOID) {
     const uint32_t peOff = *reinterpret_cast<uint32_t*>(g_base + 0x3C);
     const uint32_t tds   = *reinterpret_cast<uint32_t*>(g_base + peOff + 8);
     isaac::SelectBuild(tds);
+    const bool knownBuild = isaac::IsKnownBuild(tds);
+    const bool bySignature = !isaac::g_isRepentogon && (!knownBuild || g_cfg.useSignatures);
+    if (!knownBuild) isaac::g_build = isaac::kBuild_Signature;
 
     char host[MAX_PATH] = {0};
     GetModuleFileNameA(nullptr, host, MAX_PATH);
@@ -2763,9 +2995,10 @@ DWORD WINAPI Init(LPVOID) {
     Log("host exe = %s", host);
     Log("build = %s (PE TimeDateStamp 0x%08X)",
         isaac::g_isRepentogon                        ? "1.9.7.12 / REPENTOGON" :
+        isaac::g_build == isaac::kBuild_1_9_7_20     ? "1.9.7.20 / Steam" :
         isaac::g_build == isaac::kBuild_1_9_7_19     ? "1.9.7.19 / Steam" :
         tds == isaac::kTimeDateStamp_1_9_7_17        ? "1.9.7.17 / Steam"
-                                                     : "UNKNOWN - using 1.9.7.17 offsets",
+                                                     : "unknown - resolving addresses by signature",
         tds);
 
     // The overlay compositor's KAGE render path is not ported to 1.9.7.12 (Clear/Flush/
@@ -2781,6 +3014,11 @@ DWORD WINAPI Init(LPVOID) {
 
     if (g_cfg.pretendUnsupported) {
         Log("[test] PretendUnsupported = 1 - behaving as on a game build we do not know");
+        return AnnounceWithoutPatching(kStatusUnsupported);
+    }
+
+    if (bySignature && !ResolveBySignature(knownBuild)) {
+        Log("[FATAL] addresses could not be resolved by signature - not patching");
         return AnnounceWithoutPatching(kStatusUnsupported);
     }
 
