@@ -14,7 +14,7 @@ This is a beta. If something stutters or looks wrong, please
 
 ## What you need
 
-- The game on Steam, up to date (v1.9.7.20). The two versions before it (v1.9.7.19 and
+- The game on Steam, up to date (v1.9.7.22). The versions before it (v1.9.7.20, v1.9.7.19 and
   v1.9.7.17) and the REPENTOGON copy (v1.9.7.12) work too.
 - Windows. For Steam Deck and Linux see [below](#steam-deck-and-linux).
 - A display that runs above 60 Hz.

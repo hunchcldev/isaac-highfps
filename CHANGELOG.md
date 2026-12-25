@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.15.1
+
+**The Steam build v1.9.7.22 (J527) is supported.** Two members the mod reads moved: the
+Manager's frame counter by 8 bytes, the game's tick counter by 4. No function the mod touches
+changed.
+
+**The signature lookup survives the kind of change this update made.** On v1.9.7.22, v0.15.0
+did not recognise the build, could not resolve its addresses and left the game alone. Nothing
+it relies on had changed at the places it looked: the compiler had laid one loop out
+differently, which altered two short jump distances and the padding in front of the loop, and
+it had moved a stack slot next to one data reference. Signatures now leave jump distances open
+and never span padding. Data addresses and struct offsets are read at three independent places
+instead of two. Two of them have to match and all that match have to agree, so an update may
+cost one place without costing the value. Generated from the two previous builds alone, the new
+table resolves every address on v1.9.7.22.
+
 ## v0.15.0
 
 **The Steam build v1.9.7.20 (J514) is supported.** It is v1.9.7.19 with everything moved. No

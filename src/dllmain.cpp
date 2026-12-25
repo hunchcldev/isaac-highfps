@@ -2255,6 +2255,7 @@ bool InstallOverlay() {
     // compared: anything further in tends to be an absolute address the loader rebases.
     const bool b19 = isaac::g_build == isaac::kBuild_1_9_7_19 ||
                      isaac::g_build == isaac::kBuild_1_9_7_20 ||
+                     isaac::g_build == isaac::kBuild_1_9_7_22 ||
                      isaac::g_build == isaac::kBuild_Signature;
 
     static const uint8_t kPush17[]  = {0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x08};
@@ -2851,20 +2852,48 @@ bool ResolveBySignature(bool haveTable) {
         if (ok[i] && e.kind == Sig::Disp32)
             value[i] = *reinterpret_cast<const uint32_t*>(hit + e.at);
         if (!ok[i]) {
-            groupOk[e.group] = false;
+            if (e.kind == Sig::Witness) groupOk[e.group] = false;
             Log("[sig] %s: %s", e.name, n == 0 ? "no match" : "more than one match");
         }
     }
 
+    // A value is read at up to three sites that have nothing to do with each other. The
+    // compiler is free to rearrange any one of them between two game builds - a stack slot
+    // moves, a loop gets laid out differently - so a site that no longer matches is expected
+    // and is not held against the value. What is required is that two sites still match,
+    // which is what makes a unique match trustworthy, and that no two matching sites
+    // disagree. A value with a single site (a function or a patch location, found by its own
+    // bytes) has to match there.
     for (int i = 0; i < kSignatureCount; ++i) {
-        for (int j = i + 1; j < kSignatureCount; ++j) {
-            const Sig::Entry& a = kSignatures[i];
-            const Sig::Entry& b = kSignatures[j];
-            if (!a.out || a.out != b.out || !ok[i] || !ok[j] || value[i] == value[j]) continue;
+        const Sig::Entry& a = kSignatures[i];
+        if (!a.out) continue;
+        bool first = true;
+        for (int j = 0; j < i; ++j)
+            if (kSignatures[j].out == a.out) first = false;
+        if (!first) continue;
+
+        int sites = 0, matched = 0;
+        uintptr_t agreed = 0;
+        bool disagree = false;
+        for (int j = i; j < kSignatureCount; ++j) {
+            if (kSignatures[j].out != a.out) continue;
+            ++sites;
+            if (!ok[j]) continue;
+            if (matched && value[j] != agreed) {
+                disagree = true;
+                Log("[sig] %s: two sites disagree (0x%08X and 0x%08X)", a.name,
+                    (unsigned)agreed, (unsigned)value[j]);
+            }
+            if (!matched) agreed = value[j];
+            ++matched;
+        }
+        const int need = sites >= 2 ? 2 : 1;
+        if (disagree || matched < need) {
             groupOk[a.group] = false;
-            groupOk[b.group] = false;
-            Log("[sig] %s: two sites disagree (0x%08X and 0x%08X)", a.name,
-                (unsigned)value[i], (unsigned)value[j]);
+            if (!disagree)
+                Log("[sig] %s: only %d of %d sites matched, %d needed", a.name, matched, sites, need);
+        } else if (matched < sites) {
+            Log("[sig] %s: %d of %d sites matched and agree - resolved", a.name, matched, sites);
         }
     }
 
@@ -2874,6 +2903,10 @@ bool ResolveBySignature(bool haveTable) {
     for (int i = 0; i < kSignatureCount; ++i) {
         const Sig::Entry& e = kSignatures[i];
         if (!e.out || !ok[i] || !groupOk[e.group]) continue;
+        bool counted = false;
+        for (int j = 0; j < i; ++j)
+            if (kSignatures[j].out == e.out && ok[j]) counted = true;
+        if (counted) continue;
         ++resolved;
         if (haveTable) {
             ++compared;
@@ -2995,6 +3028,7 @@ DWORD WINAPI Init(LPVOID) {
     Log("host exe = %s", host);
     Log("build = %s (PE TimeDateStamp 0x%08X)",
         isaac::g_isRepentogon                        ? "1.9.7.12 / REPENTOGON" :
+        isaac::g_build == isaac::kBuild_1_9_7_22     ? "1.9.7.22 / Steam" :
         isaac::g_build == isaac::kBuild_1_9_7_20     ? "1.9.7.20 / Steam" :
         isaac::g_build == isaac::kBuild_1_9_7_19     ? "1.9.7.19 / Steam" :
         tds == isaac::kTimeDateStamp_1_9_7_17        ? "1.9.7.17 / Steam"
