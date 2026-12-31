@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <cstdio>
 #include "offsets.h"
+#include "sampled_motion.h"
 #include "version.h"
 
 namespace {
@@ -47,6 +48,7 @@ struct Config {
     bool subpixelSprites = true;     // neutralise the renderer's RT-pixel snapping
     bool inputEdgeGate = true;       // report an input edge once per poll, not once per frame
     bool rayCadence = true;          // keep the stage light rays' glimmer at its 60 Hz pace
+    bool sampledMotion = false;
     bool sceneMotion = true;         // smooth the room-transition slide and the menu camera too
     bool showFps = false;
     bool pretendUnsupported = false;
@@ -72,6 +74,7 @@ void LoadConfig() {
     g_cfg.subpixelSprites   = GetPrivateProfileIntA("highfps", "SubpixelSprites", 1, path) != 0;
     g_cfg.inputEdgeGate     = GetPrivateProfileIntA("highfps", "InputEdgeGate", 1, path) != 0;
     g_cfg.rayCadence        = GetPrivateProfileIntA("highfps", "RayCadence", 1, path) != 0;
+    g_cfg.sampledMotion     = g_cfg.interpolate && GetPrivateProfileIntA("highfps", "SampledMotion", 0, path) != 0;
     g_cfg.sceneMotion       = GetPrivateProfileIntA("highfps", "SceneMotion", 1, path) != 0;
     g_cfg.showFps           = GetPrivateProfileIntA("highfps", "ShowFps", 0, path) != 0;
     g_cfg.pretendUnsupported = GetPrivateProfileIntA("highfps", "PretendUnsupported", 0, path) != 0;
@@ -467,11 +470,17 @@ void SampleCamera() {
 // to (held screen position - SNAPPED player term): staircase and ramp step in the same
 // instant, the sum is exact, and the background inherits a scroll in whole RT pixels - the
 // finest motion the snapped world can show anyway.
-void PreviewCamera(float /*unused*/) {
+void PreviewCamera(float alpha) {
     if (!g_cam.valid) return;
     float* c = CamField();
     if (!c) return;
     g_cam.applied = true;
+    if (g_cfg.sampledMotion) {
+        // Follow the measured scroll, including easing and room-edge clamps.
+        for (int a = 0; a < 2; ++a)
+            c[a] = sampled::Mix(g_cam.prev[a], g_cam.cur[a], alpha);
+        return;
+    }
 
     const float s = SnapScale();
     const uintptr_t e = g_playerEnt;
@@ -695,6 +704,8 @@ void RollbackPreviews() {
 // theirs is a per-1/60 displacement, while everything else is per-1/30. Each therefore
 // gets its own share of its own interval.
 void PreviewPass(float worldAlpha, float playerAlpha) {
+    static sampled::Player history[16] = {};
+    unsigned slot = 0;
     g_playerRenderDelta[0] = g_playerRenderDelta[1] = 0.0f;   // no player found -> camera holds
     g_playerEnt = 0;                                          // re-stashed below if he exists
     ForEachEntity([&](uintptr_t e) {
@@ -710,14 +721,20 @@ void PreviewPass(float worldAlpha, float playerAlpha) {
 
         if (*reinterpret_cast<uint32_t*>(e + isaac::kEntType) == 1) {
             g_playerEnt = e;
-            // The player: predict, so that input stays immediate. His own second
-            // integrator pass means the window here is 1/60 s, not a whole tick.
-            const float step = playerAlpha
-                             * *reinterpret_cast<float*>(e + isaac::kEntTimeScale)
-                             * *reinterpret_cast<float*>(e + isaac::kEntFriction);
-            const auto* vel = reinterpret_cast<float*>(e + isaac::kEntVelocity);
-            pos[0] = backup[0] + step * vel[0];
-            pos[1] = backup[1] + step * vel[1];
+            if (g_cfg.sampledMotion) {
+                if (slot >= 16) return;
+                history[slot++].Render(e, Fingerprint(e), g_lastWrapperTime,
+                                       g_worldAdvancing, backup, playerAlpha, pos);
+            } else {
+                // The player: predict, so that input stays immediate. His own second
+                // integrator pass means the window here is 1/60 s, not a whole tick.
+                const float step = playerAlpha
+                                 * *reinterpret_cast<float*>(e + isaac::kEntTimeScale)
+                                 * *reinterpret_cast<float*>(e + isaac::kEntFriction);
+                const auto* vel = reinterpret_cast<float*>(e + isaac::kEntVelocity);
+                pos[0] = backup[0] + step * vel[0];
+                pos[1] = backup[1] + step * vel[1];
+            }
             // Hand the camera the exact sub-frame move so it can keep the player screen-locked.
             g_playerRenderDelta[0] = pos[0] - backup[0];
             g_playerRenderDelta[1] = pos[1] - backup[1];
@@ -959,7 +976,8 @@ int __cdecl HookedUpdateWrapper() {
             now = Now();
         }
         g_nextPresent += period;
-        if (now - g_nextPresent > 0.25) g_nextPresent = now + period;
+        if (g_cfg.sampledMotion ? now >= g_nextPresent : now - g_nextPresent > 0.25)
+            g_nextPresent = now + period;
     }
 
     const double now = Now();
@@ -1066,8 +1084,8 @@ int __cdecl HookedUpdateWrapper() {
             // around — so his prediction, and only his, is switched off there.
             __try {
                 PreviewPass(frac(now - g_lastTickTime, kTickPeriod),
-                            g_worldAdvancing ? frac(now - g_lastWrapperTime, kWrapperPeriod)
-                                             : 0.0f);
+                            g_cfg.sampledMotion ? sampled::Phase(now, g_lastWrapperTime, kWrapperPeriod)
+                            : g_worldAdvancing ? frac(now - g_lastWrapperTime, kWrapperPeriod) : 0.0f);
             } __except (EXCEPTION_EXECUTE_HANDLER) {
                 g_previewEnabled = false;
                 Log("[warn] preview pass faulted - intermediate frames disabled, "
@@ -1116,7 +1134,9 @@ int __cdecl HookedUpdateWrapper() {
         }
     }
 
-    g_lastWrapperTime = now;
+    // At 144 Hz a scheduled 60 Hz update can land on either the second or
+    // third presentation. Preserve the fractional time already elapsed.
+    g_lastWrapperTime = g_cfg.sampledMotion ? g_nextWrapper - kWrapperPeriod : now;
 
     // An authoritative tick is every second wrapper call: the one that rolls previews
     // back and runs the real 30 Hz logic. Only there does it make sense to ask whether
@@ -1124,7 +1144,7 @@ int __cdecl HookedUpdateWrapper() {
     const uint32_t counter = FrameCounter();
     const bool logicPhase = (counter & 1) != 0;     // this call lands on even -> logic
     if (logicPhase) {
-        g_lastTickTime = now;
+        g_lastTickTime = g_lastWrapperTime;
         const uint32_t gameFrame = GameFrame();
         g_worldAdvancing = (gameFrame != g_lastGameFrame);
         g_lastGameFrame = gameFrame;
@@ -1172,7 +1192,9 @@ int __cdecl HookedUpdateWrapper() {
             // extrapolation - one frame in three drawn by a different rule, which reads
             // as a hitch twice per tick.
             const double a = (now - g_lastTickTime) / kTickPeriod;
-            PreviewPass(float(a < 0.0 ? 0.0 : (a > 1.0 ? 1.0 : a)), 0.0f);
+            PreviewPass(float(a < 0.0 ? 0.0 : (a > 1.0 ? 1.0 : a)),
+                        g_cfg.sampledMotion ? sampled::Phase(now, g_lastWrapperTime, kWrapperPeriod)
+                                            : 0.0f);
         } __except (EXCEPTION_EXECUTE_HANDLER) {
             g_previewEnabled = false;
             Log("[warn] track sampling faulted - intermediate frames disabled");
@@ -3174,6 +3196,7 @@ DWORD WINAPI Init(LPVOID) {
     }
 
     g_previewEnabled = g_cfg.interpolate;
+    if (g_cfg.sampledMotion) Log("sampled player and camera motion ON");
     Log("intermediate frames %s, MaxFps=%d",
         g_previewEnabled ? "ON (self-computed, no engine calls)" : "OFF (config)", g_cfg.maxFps);
     if (g_previewEnabled && g_cfg.sceneMotion)
