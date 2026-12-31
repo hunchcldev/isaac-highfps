@@ -153,6 +153,7 @@ people need:
 | `ShowFps` | 0 | 1 shows the frame rate at the top of the screen |
 | `MaxFps` | 0 | Caps the frame rate, for example 120. 0 means no cap |
 | `Interpolate` | 1 | 0 gives more frames but no in-between positions |
+| `SampledMotion` | 0 | 1 interpolates measured player and camera positions on both axes. Requires Interpolate. Adds about 17 ms of visual latency. |
 | `Enabled` | 1 | 0 switches the mod off without deleting it |
 
 The ini file explains every other setting.

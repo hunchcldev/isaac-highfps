@@ -10,6 +10,10 @@ Enabled = 1
 ; frames of the same 60 Hz motion. Mostly useful for telling the two effects apart.
 Interpolate = 1
 
+; Optional smooth scrolling using two measured positions. Requires Interpolate.
+; Adds one 60 Hz step of visual latency to player movement.
+SampledMotion = 0
+
 ; 0 = run at whatever the display allows. Otherwise a hard cap, e.g. 120.
 ; The mod drops to 60 on its own during loads and menus regardless of this.
 MaxFps = 0
