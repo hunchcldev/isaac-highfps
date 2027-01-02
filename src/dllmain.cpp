@@ -340,29 +340,24 @@ Track* FindTrack(uintptr_t e, bool create) {
 // in Room+0x1204/+0x1208 - and THAT field is what every sprite draw adds (proven live:
 // it steps at exactly 60 Hz no matter what we write into the camera). So this preview
 // operates on the scroll field itself: sampled authoritative once per real frame,
-// advanced by us on every rendered frame, rolled back before every tick.
+// interpolated between the last two real samples on every rendered frame, and rolled
+// back before every tick.
 //
-// The advance is the player screen-lock: while the offset is scrolling on an axis it
-// moves one-for-one with the player, so we move it with the player's own sub-frame
-// extrapolation - and in the exact quantisation the renderer applies. Every sprite's
-// position term is snapped to the render-target pixel grid BEFORE this offset is added
-// (see kSnapScaleA), so the offset must carry the SNAPPED player movement: staircase and
-// ramp then step in the same instant and the drawn player holds one RT pixel exactly.
-// sTarget is the drawn screen position we hold him at; it follows only the unsnapped
-// legitimate drift (camera easing, room clamps) sampled at real frames.
+// Interpolation between prev and cur (rather than screen-locking to the extrapolated
+// player) guarantees the scroll stays strictly between two engine-clamped positions:
+// it cannot overshoot room walls, expose the black border, or snap back during camera
+// easing (starting/stopping, reversing direction, or approaching a room edge). During
+// steady scrolling the camera's +frameAlpha*(cur - prev) matches the player's opposite
+// sub-frame move, keeping the player steady on screen without wall jitter.
 struct CamTrack {
     float prev[2];   // authoritative scroll offset two real frames ago
     float cur[2];    // authoritative scroll offset at the last real frame
     bool  applied;   // a preview currently sits in the live field
     bool  valid;     // prev/cur hold two consecutive real samples
-    bool  locked[2]; // per-axis: player currently screen-locked on this axis
-    float sTarget[2];// per-axis: drawn player screen position we hold (snap-anchored)
-    float fb[2];     // per-axis: f(player authoritative pos) at the last real frame
 } g_cam = {};
 
 // The player's sub-frame movement this frame (rendered position minus authoritative), captured
-// while PreviewPass predicts the player and consumed by PreviewCamera to keep him screen-locked.
-// Zero on a real frame and whenever there is no player, so the camera stays authoritative.
+// while PreviewPass predicts the player (logged by DiagDump).
 float g_playerRenderDelta[2] = {0.0f, 0.0f};
 
 float* CamField() {
@@ -374,36 +369,7 @@ float* CamField() {
 }
 
 // The player entity, stashed by PreviewPass on every pass (zero when there is none).
-// Both the sample and the preview below need his position, because the lock is defined
-// by where the RENDERER will draw him, not by where the camera is.
 uintptr_t g_playerEnt = 0;
-
-inline bool PlayerValid(uintptr_t e) {
-    return e >= 0x10000 && *reinterpret_cast<uint32_t*>(e + isaac::kEntType) == 1;
-}
-
-// world -> pre-snap screen units, exactly the renderer's mapping (axis 0 = x, 1 = y):
-// every sprite draw computes floor(MapToScreen(pos) * s + 0.5) / s + scrollOffset.
-inline float MapToScreen(int axis, float world) {
-    const float ortho = *reinterpret_cast<float*>(
-        Addr(axis ? isaac::kOrthoHeight : isaac::kOrthoWidth));
-    return (world - (axis ? 140.0f : 60.0f)) * 0.65f
-         + (ortho - (axis ? 182.0f : 338.0f)) * 0.5f;
-}
-
-// True once the renderer's snapping has been patched out (see InstallSubpixel): the
-// drawn position then IS the smooth position, and everything modelling the snap has to
-// switch off with it or it would reintroduce the very sawtooth it used to cancel.
-bool g_subpixelActive = false;
-
-// RT pixels per screen unit, or 0 while the graphics are not up / values are implausible.
-// Also 0 when the snapping is patched out - callers use s == 0 as "do not model a snap".
-inline float SnapScale() {
-    if (g_subpixelActive) return 0.0f;
-    const float s = *reinterpret_cast<float*>(Addr(isaac::kSnapScaleA))
-                  * *reinterpret_cast<float*>(Addr(isaac::kSnapScaleB));
-    return (s > 0.01f && s < 1024.0f) ? s : 0.0f;
-}
 
 // A camera step larger than this is a room change or a hard snap, not a scroll, and must not
 // be smeared across. Normal fast scrolling is a few units per 60 Hz frame; a room change is
@@ -421,11 +387,7 @@ void RollbackCamera() {
 }
 
 // Sample the authoritative scroll offset once per real (60 Hz) frame, right after the
-// engine tick - the engine refreshes it from the camera exactly there. The player is
-// authoritative at the same moment, so this is also where the held screen position
-// follows the legitimate drift: whatever the offset moved beyond mirroring the player's
-// own step (camera easing, room-edge clamps). Both terms unsnapped, both smooth - the
-// sawtooth lives only in the snapped term, and that one is handled by PreviewCamera.
+// engine tick - the engine refreshes it from the camera exactly there.
 void SampleCamera() {
     float* c = CamField();
     if (!c) { g_cam.valid = false; g_cam.applied = false; return; }
@@ -433,16 +395,6 @@ void SampleCamera() {
     if (!fresh) {
         const float dx = c[0] - g_cam.cur[0], dy = c[1] - g_cam.cur[1];
         if (dx * dx + dy * dy > kCamMaxStepSq) fresh = true;   // room change / snap
-    }
-    const uintptr_t e = g_playerEnt;
-    const bool player = PlayerValid(e);
-    for (int a = 0; a < 2; ++a) {
-        if (fresh || !player) { g_cam.locked[a] = false; continue; }
-        const float fbNew =
-            MapToScreen(a, reinterpret_cast<float*>(e + isaac::kEntPosition)[a]);
-        if (g_cam.locked[a])
-            g_cam.sTarget[a] += (c[a] - g_cam.cur[a]) + (fbNew - g_cam.fb[a]);
-        g_cam.fb[a] = fbNew;
     }
     g_cam.prev[0] = fresh ? c[0] : g_cam.cur[0];
     g_cam.prev[1] = fresh ? c[1] : g_cam.cur[1];
@@ -452,48 +404,17 @@ void SampleCamera() {
     g_cam.applied = false;   // authoritative now; nothing to roll back
 }
 
-// Lock the player to the screen: on any axis the offset is actually scrolling on, it moves
-// one-for-one with the player, so we advance it with the player's own sub-frame
-// extrapolation. On an axis in the dead zone (offset not scrolling this frame) hold still,
-// so a player moving inside the dead zone slides across the screen as it should. cur is the
-// authoritative value the engine's next 60 Hz refresh supersedes, restored by RollbackCamera.
-//
-// The advance is NOT the raw sub-frame delta. The renderer quantises the position term of
-// every sprite to the render-target pixel grid BEFORE adding this offset (see kSnapScaleA in
-// offsets.h). Advancing by the raw delta would hold the player's TRUE screen position while
-// his DRAWN position keeps stepping whole RT pixels every time his world position crosses a
-// grid line: a one-pixel sawtooth against a smoothly scrolling background, on him alone -
-// everything not locked reads the same quantisation as ordinary motion. So the offset is set
-// to (held screen position - SNAPPED player term): staircase and ramp step in the same
-// instant, the sum is exact, and the background inherits a scroll in whole RT pixels - the
-// finest motion the snapped world can show anyway.
-void PreviewCamera(float /*unused*/) {
+// Interpolate the room scroll offset across the 60 Hz frame interval between the last two
+// authoritative samples. Both endpoints are real, room-clamped offsets produced by the
+// engine, so the view moves monotonically with zero boundary overshoot or snap-back.
+void PreviewCamera(float frameAlpha) {
     if (!g_cam.valid) return;
     float* c = CamField();
     if (!c) return;
     g_cam.applied = true;
 
-    const float s = SnapScale();
-    const uintptr_t e = g_playerEnt;
-    const bool player = PlayerValid(e);
-    constexpr float kScrollEpsSq = 0.05f * 0.05f;
-    for (int a = 0; a < 2; ++a) {
-        const float d = g_cam.cur[a] - g_cam.prev[a];
-        const bool scrolling = player && d * d > kScrollEpsSq;
-        if (scrolling) {
-            const float fp =
-                MapToScreen(a, reinterpret_cast<float*>(e + isaac::kEntPosition)[a]);
-            const float snapFp = s != 0.0f ? floorf(fp * s + 0.5f) / s : fp;
-            if (!g_cam.locked[a])   // engage where he is drawn right now: no jump
-                g_cam.sTarget[a] = g_cam.cur[a]
-                                 + (s != 0.0f ? floorf(g_cam.fb[a] * s + 0.5f) / s
-                                              : g_cam.fb[a]);
-            c[a] = g_cam.sTarget[a] - snapFp;
-        } else {
-            c[a] = g_cam.cur[a];
-        }
-        g_cam.locked[a] = scrolling;
-    }
+    for (int a = 0; a < 2; ++a)
+        c[a] = g_cam.prev[a] + frameAlpha * (g_cam.cur[a] - g_cam.prev[a]);
 }
 
 // ------------------------------------------------------------ scene motion
@@ -694,7 +615,7 @@ void RollbackPreviews() {
 // Velocity means different things per type: players are integrated twice per tick, so
 // theirs is a per-1/60 displacement, while everything else is per-1/30. Each therefore
 // gets its own share of its own interval.
-void PreviewPass(float worldAlpha, float playerAlpha) {
+void PreviewPass(float worldAlpha, float playerAlpha, float frameAlpha) {
     g_playerRenderDelta[0] = g_playerRenderDelta[1] = 0.0f;   // no player found -> camera holds
     g_playerEnt = 0;                                          // re-stashed below if he exists
     ForEachEntity([&](uintptr_t e) {
@@ -734,10 +655,10 @@ void PreviewPass(float worldAlpha, float playerAlpha) {
         pos[1] = t->prev[1] + worldAlpha * (t->cur[1] - t->prev[1]);
     });
 
-    // The scroll offset rides the player's timeline (extrapolated), so it is advanced on
-    // real frames too: the drawn frame has to follow the same rule as the intermediate
-    // ones, or the locked player would step once per 60 Hz refresh.
-    PreviewCamera(playerAlpha);
+    // Interpolate the room scroll offset across the 60 Hz frame interval (prev -> cur).
+    // Uses frameAlpha rather than playerAlpha so camera easing stays smooth even when
+    // player prediction is paused (e.g., cutscenes or the frame a pause starts).
+    PreviewCamera(frameAlpha);
 
     // The slide follows its own step clock, the menu camera the 60 Hz frame. The frame alpha
     // is computed here rather than taken from playerAlpha, which is deliberately zero while
@@ -1045,19 +966,20 @@ int __cdecl HookedUpdateWrapper() {
         }
     }
 
+    auto frac = [](double elapsed, double period) {
+        const double a = elapsed / period;
+        return float(a < 0.0 ? 0.0 : (a > 1.0 ? 1.0 : a));
+    };
+
     if (now < g_nextWrapper) {
         // The render following this return shows a frame vanilla never drew, so the
         // Lua gate swallows every engine->Lua dispatch in it.
         g_luaFrameIntermediate = 1;
         // Intermediate frame: no logic runs, but we can still show a state the engine
         // never draws — provided the world is actually moving.
+        const float worldAlpha = frac(now - g_lastTickTime, kTickPeriod);
+        const float frameAlpha = frac(now - g_lastWrapperTime, kWrapperPeriod);
         if (g_previewEnabled) {
-            // Never extrapolate past the tick we are waiting for. A late tick would
-            // otherwise send everything shooting ahead of where it is about to be.
-            auto frac = [](double elapsed, double period) {
-                const double a = elapsed / period;
-                return float(a < 0.0 ? 0.0 : (a > 1.0 ? 1.0 : a));
-            };
             // No rollback needed here: the preview recomputes from the backup, which
             // still holds the authoritative position.
             // Interpolation is safe even when nothing is moving: with prev == cur the
@@ -1065,9 +987,9 @@ int __cdecl HookedUpdateWrapper() {
             // player is predicted from velocity, and a frozen world keeps stale velocity
             // around — so his prediction, and only his, is switched off there.
             __try {
-                PreviewPass(frac(now - g_lastTickTime, kTickPeriod),
-                            g_worldAdvancing ? frac(now - g_lastWrapperTime, kWrapperPeriod)
-                                             : 0.0f);
+                PreviewPass(worldAlpha,
+                            g_worldAdvancing ? frameAlpha : 0.0f,
+                            frameAlpha);
             } __except (EXCEPTION_EXECUTE_HANDLER) {
                 g_previewEnabled = false;
                 Log("[warn] preview pass faulted - intermediate frames disabled, "
@@ -1077,14 +999,8 @@ int __cdecl HookedUpdateWrapper() {
             g_prof.ourSum += ours;
             if (ours > g_prof.ourMax) g_prof.ourMax = ours;
         }
-        if (g_cfg.diag) {
-            auto frac = [](double e, double p) {
-                const double a = e / p;
-                return float(a < 0.0 ? 0.0 : (a > 1.0 ? 1.0 : a));
-            };
-            DiagDump(false, frac(now - g_lastTickTime, kTickPeriod),
-                     frac(now - g_lastWrapperTime, kWrapperPeriod));
-        }
+        if (g_cfg.diag)
+            DiagDump(false, worldAlpha, frameAlpha);
         // The render that follows shows the mod layer from the last real frame. Nothing
         // to clear and nothing for Lua to add, so the flag only matters to the compositor.
         g_inRenderPhase = 1;
@@ -1116,7 +1032,11 @@ int __cdecl HookedUpdateWrapper() {
         }
     }
 
-    g_lastWrapperTime = now;
+    // Anchor interpolation origins to the exact 60 Hz cadence grid (g_nextWrapper - period),
+    // not to `now` (which arrives 0..2 ms late after the previous render). Measuring against
+    // the grid keeps scroll velocity constant across every real->intermediate boundary
+    // instead of stalling on real frames and lurching on the next intermediate frame.
+    g_lastWrapperTime = g_nextWrapper - kWrapperPeriod;
 
     // An authoritative tick is every second wrapper call: the one that rolls previews
     // back and runs the real 30 Hz logic. Only there does it make sense to ask whether
@@ -1124,7 +1044,7 @@ int __cdecl HookedUpdateWrapper() {
     const uint32_t counter = FrameCounter();
     const bool logicPhase = (counter & 1) != 0;     // this call lands on even -> logic
     if (logicPhase) {
-        g_lastTickTime = now;
+        g_lastTickTime = g_lastWrapperTime;
         const uint32_t gameFrame = GameFrame();
         g_worldAdvancing = (gameFrame != g_lastGameFrame);
         g_lastGameFrame = gameFrame;
@@ -1147,6 +1067,8 @@ int __cdecl HookedUpdateWrapper() {
     if (upd > g_prof.updMax) g_prof.updMax = upd;
 
     const double oursStart = Now();
+    float realWorldAlpha = 0.0f;
+    float realFrameAlpha = 0.0f;
 
     if (g_previewEnabled) {
         __try {
@@ -1167,12 +1089,15 @@ int __cdecl HookedUpdateWrapper() {
                 g_sceneMoving = g_trans.moving || g_menu.moving;
             }
 
-            // This frame gets rendered too, so it has to follow the same rule as the
-            // intermediate ones. Left alone it would show the engine's own half-step
-            // extrapolation - one frame in three drawn by a different rule, which reads
-            // as a hitch twice per tick.
-            const double a = (now - g_lastTickTime) / kTickPeriod;
-            PreviewPass(float(a < 0.0 ? 0.0 : (a > 1.0 ? 1.0 : a)), 0.0f);
+            // Evaluate the real frame at its actual render timestamp on the 60 Hz grid so
+            // scrolling and entity motion advance smoothly through the real-frame boundary
+            // instead of stalling at alpha=0.
+            const double renderNow = Now();
+            realWorldAlpha = frac(renderNow - g_lastTickTime, kTickPeriod);
+            realFrameAlpha = frac(renderNow - g_lastWrapperTime, kWrapperPeriod);
+            PreviewPass(realWorldAlpha,
+                        g_worldAdvancing ? realFrameAlpha : 0.0f,
+                        realFrameAlpha);
         } __except (EXCEPTION_EXECUTE_HANDLER) {
             g_previewEnabled = false;
             Log("[warn] track sampling faulted - intermediate frames disabled");
@@ -1182,10 +1107,8 @@ int __cdecl HookedUpdateWrapper() {
         if (ours > g_prof.ourMax) g_prof.ourMax = ours;
     }
 
-    if (g_cfg.diag) {
-        const double a = (now - g_lastTickTime) / kTickPeriod;
-        DiagDump(true, float(a < 0.0 ? 0.0 : (a > 1.0 ? 1.0 : a)), 0.0f);
-    }
+    if (g_cfg.diag)
+        DiagDump(true, realWorldAlpha, realFrameAlpha);
 
     // A real frame: the render that follows is the one Lua is allowed to draw in, so the
     // layer it draws into has to exist by the time we get there.
@@ -3119,13 +3042,10 @@ DWORD WINAPI Init(LPVOID) {
 
     if (g_cfg.subpixelSprites) {
         const int n = InstallSubpixel();
-        g_subpixelActive = n > 0;
         if (n > 0)
-            Log("subpixel sprites: %d snap sites neutralised - drawn positions are now "
-                "continuous, snap-aware camera lock off", n);
+            Log("subpixel sprites: %d snap sites neutralised - drawn positions are now continuous", n);
         else
-            Log("[warn] subpixel scan found no snap sites - RT-pixel snapping stays, "
-                "snap-aware camera lock stays on");
+            Log("[warn] subpixel scan found no snap sites - RT-pixel snapping stays");
     }
 
     if (g_cfg.rayCadence)
